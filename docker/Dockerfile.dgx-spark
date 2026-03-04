@@ -1,0 +1,160 @@
+# =============================================================================
+# Dockerfile for Isaac-GR00T on NVIDIA DGX Spark (GB10 / aarch64 / CUDA 13.0)
+#
+# References:
+#   https://zenn.dev/atsurobo/articles/dgx-spark-groot-n1-setup-guide
+#   https://zenn.dev/atsurobo/articles/dgx-spark-groot-n1-inference
+#
+# DGX Spark constraints:
+#   - GPU: NVIDIA GB10 (Blackwell, sm_121)
+#   - CPU: ARM (aarch64) - x86_64 binaries are incompatible
+#   - CUDA: 13.0 (requires PyTorch 2.9+)
+#   - Memory: 128GB Unified Memory
+#
+# Usage:
+#   # Build
+#   docker build -f docker/Dockerfile.dgx-spark -t gr00t-dgx-spark .
+#
+#   # Run
+#   docker run -it --gpus all --ipc=host --ulimit memlock=-1 --ulimit stack=67108864 \
+#     -v ~/.cache/huggingface:/root/.cache/huggingface \
+#     gr00t-dgx-spark /bin/bash
+# =============================================================================
+
+FROM nvidia/cuda:13.0.0-devel-ubuntu24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV NVIDIA_DRIVER_CAPABILITIES=graphics,utility,compute
+
+# --- CUDA environment ---
+ENV CUDA_HOME=/usr/local/cuda
+ENV PATH=${CUDA_HOME}/bin:${PATH}
+ENV LD_LIBRARY_PATH=${CUDA_HOME}/lib64:${LD_LIBRARY_PATH}
+
+# --- Triton: use system ptxas (supports sm_121a / GB10) ---
+#   Triton bundles its own ptxas which doesn't recognize sm_121a.
+#   Point it to the CUDA 13.0 toolkit's ptxas instead.
+ENV TRITON_PTXAS_PATH=${CUDA_HOME}/bin/ptxas
+
+# --- System dependencies ---
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential yasm cmake libtool git pkg-config \
+    libass-dev libfreetype6-dev libvorbis-dev \
+    autoconf automake texinfo tmux ffmpeg \
+    libegl1 \
+    software-properties-common \
+    curl ca-certificates && \
+    rm -rf /var/lib/apt/lists/*
+
+# --- Python 3.10 from deadsnakes PPA (Ubuntu 24.04 default is 3.12) ---
+RUN add-apt-repository -y ppa:deadsnakes/ppa && \
+    apt-get update && apt-get install -y --no-install-recommends \
+    python3.10 python3.10-dev python3.10-venv && \
+    rm -rf /var/lib/apt/lists/*
+
+# --- Make python3.10 the default ---
+RUN update-alternatives --install /usr/bin/python python /usr/bin/python3.10 1 && \
+    update-alternatives --install /usr/bin/python3 python3 /usr/bin/python3.10 1
+
+# --- EGL / Vulkan config ---
+RUN mkdir -p /usr/share/glvnd/egl_vendor.d && \
+    cat >/usr/share/glvnd/egl_vendor.d/10_nvidia.json <<'EOF'
+{
+    "file_format_version" : "1.0.0",
+    "ICD" : {
+        "library_path" : "libEGL_nvidia.so.0"
+    }
+}
+EOF
+
+RUN mkdir -p /usr/share/vulkan/icd.d && \
+    cat >/usr/share/vulkan/icd.d/nvidia_icd.json <<'EOF'
+{
+    "file_format_version": "1.0.0",
+    "ICD": {
+        "library_path": "libGLX_nvidia.so.0",
+        "api_version": "1.2.140"
+    }
+}
+EOF
+
+# --- Install uv package manager ---
+RUN curl -LsSf https://astral.sh/uv/install.sh | sh
+ENV PATH="/root/.local/bin:${PATH}"
+
+# --- Copy repository ---
+COPY . /workspace/gr00t
+WORKDIR /workspace/gr00t
+
+# --- Fix pyproject.toml for aarch64 / CUDA 13.0 ---
+#   - Remove torchcodec (no aarch64 wheel, use --video-backend torchvision_av)
+#   - Remove flash-attn pinned version (install prebuilt wheel separately)
+#   - Remove torch/torchvision pins (install cu130 versions separately)
+#   - Ensure requires-python allows 3.10+
+RUN sed -i \
+    -e '/"torchcodec/d' \
+    -e '/"flash-attn/d' \
+    -e '/"torch==/d' \
+    -e '/"torchvision==/d' \
+    -e 's/requires-python = "==3.10.\*"/requires-python = ">=3.10"/' \
+    pyproject.toml && \
+    sed -i '/"torch==/d' pyproject.toml
+
+# --- Create venv outside /workspace/gr00t so volume mounts don't overwrite it ---
+RUN uv venv /opt/venv --python 3.10
+ENV VIRTUAL_ENV=/opt/venv
+ENV PATH="${VIRTUAL_ENV}/bin:${PATH}"
+
+RUN uv pip install torch==2.9.1 torchvision==0.24.1 \
+    --index-url https://download.pytorch.org/whl/cu130
+
+# --- Install FlashAttention (aarch64 prebuilt wheel) ---
+# Official flash-attn does not provide aarch64 wheels.
+# Community prebuilt by @mjun0812: https://github.com/mjun0812/flash-attention-prebuild-wheels
+RUN uv pip install "https://github.com/mjun0812/flash-attention-prebuild-wheels/releases/download/v0.7.16/flash_attn-2.8.3%2Bcu130torch2.9-cp310-cp310-linux_aarch64.whl"
+
+# --- Install remaining dependencies ---
+RUN uv pip install \
+    albumentations==1.4.18 \
+    av==15.0.0 \
+    diffusers==0.35.1 \
+    transformers==5.0.0 \
+    accelerate \
+    peft \
+    scipy==1.15.3 \
+    wandb==0.23.0 \
+    dm-tree \
+    opencv-python-headless \
+    numpy==1.26.4 \
+    lmdb==1.7.5 \
+    msgpack==1.1.0 \
+    msgpack-numpy==0.4.8 \
+    pandas==2.2.3 \
+    termcolor==3.2.0 \
+    tyro==0.9.17 \
+    click==8.1.8 \
+    datasets==3.6.0 \
+    einops==0.8.1 \
+    gymnasium==1.2.2 \
+    matplotlib==3.10.1 \
+    omegaconf==2.3.0 \
+    pyzmq==27.0.1 \
+    deepspeed==0.17.6
+
+# --- Install GR00T (editable, no-deps to prevent version conflicts) ---
+RUN uv pip install -e . --no-deps
+
+# --- Apply transformers 5.0 compatibility patches ---
+RUN python scripts/patches/apply_transformers5_patches.py
+
+# --- Verification ---
+RUN python -c "\
+import torch; \
+print(f'PyTorch: {torch.__version__}'); \
+print(f'CUDA available: {torch.cuda.is_available()}'); \
+import transformers; print(f'transformers: {transformers.__version__}'); \
+import flash_attn; print(f'flash_attn: {flash_attn.__version__}'); \
+print('All imports OK'); \
+"
+
+CMD ["/bin/bash"]
